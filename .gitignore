@@ -1,0 +1,6 @@
+Docket.app/
+*.iconset/
+icon_master.png
+.DS_Store
+index.html
+Docket.zip
