@@ -1,163 +1,169 @@
 import SwiftUI
+import AppKit
 
-// MARK: - Model
-
-struct Todo: Identifiable, Codable, Equatable {
-    var id = UUID()
-    var text: String
-    var createdAt: Date = Date()
-    var deadline: Date? = nil
-    var activeSeconds: TimeInterval = 0   // accumulated own execution time
-    var startedAt: Date? = nil            // non-nil = running
-    var completedAt: Date? = nil
-    var subtasks: [Todo] = []             // one level
-
-    init(text: String, deadline: Date? = nil) {
-        self.text = text
-        self.deadline = deadline
-    }
-
-    // Tolerant decoding: older JSON (without `subtasks`) still loads.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        text = try c.decode(String.self, forKey: .text)
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        deadline = try c.decodeIfPresent(Date.self, forKey: .deadline)
-        activeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .activeSeconds) ?? 0
-        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt)
-        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
-        subtasks = try c.decodeIfPresent([Todo].self, forKey: .subtasks) ?? []
-    }
-}
-
-enum Status { case todo, running, paused, done }
-
-extension Todo {
-    var status: Status {
-        if completedAt != nil { return .done }
-        if startedAt != nil { return .running }
-        if activeSeconds > 0 { return .paused }
-        return .todo
-    }
-    func elapsed(asOf now: Date = Date()) -> TimeInterval {
-        activeSeconds + (startedAt.map { now.timeIntervalSince($0) } ?? 0)
-    }
-    // Own time + sum of subtasks.
-    var totalSeconds: TimeInterval {
-        activeSeconds + subtasks.reduce(0) { $0 + $1.activeSeconds }
-    }
-    // Live version (counts a running timer).
-    func totalElapsed(asOf now: Date) -> TimeInterval {
-        elapsed(asOf: now) + subtasks.reduce(0) { $0 + $1.elapsed(asOf: now) }
-    }
-    var isParent: Bool { !subtasks.isEmpty }
-    var hasRunningSub: Bool { subtasks.contains { $0.startedAt != nil } }
-}
-
-func fmtDur(_ seconds: TimeInterval) -> String {
-    let t = Int(seconds), h = t / 3600, m = (t % 3600) / 60
-    if h > 0 { return "\(h)h \(m)m" }
-    if m > 0 { return "\(m)m \(t % 60)s" }
-    return "\(t)s"
-}
-
-func fmtClock(_ seconds: TimeInterval) -> String {
-    let t = Int(seconds)
-    return String(format: "%02d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60)
-}
-
-private let enUS = Locale(identifier: "en_US")
-func dm(_ d: Date) -> String { d.formatted(.dateTime.day().month().locale(enUS)) }
-
-// Builds a modified copy (never mutates the original).
-func copy(_ t: Todo, _ change: (inout Todo) -> Void) -> Todo { var n = t; change(&n); return n }
-
-// Applies the change to the todo with matching `id`, at any level.
-func modify(_ id: UUID, in list: [Todo], _ change: (Todo) -> Todo) -> [Todo] {
-    list.map { t in
-        if t.id == id { return change(t) }
-        return copy(t) { $0.subtasks = modify(id, in: t.subtasks, change) }
-    }
-}
-
-// Removes the todo with matching `id`, at any level.
-func remove(_ id: UUID, from list: [Todo]) -> [Todo] {
-    list.filter { $0.id != id }.map { copy($0) { $0.subtasks = remove(id, from: $0.subtasks) } }
-}
-
-// Pauses every running timer (tasks and subtasks) — only one runs at a time.
-func foldRunning(_ t: Todo, _ now: Date) -> Todo {
-    copy(t) {
-        if let s = t.startedAt { $0.activeSeconds += now.timeIntervalSince(s); $0.startedAt = nil }
-        $0.subtasks = t.subtasks.map { foldRunning($0, now) }
-    }
-}
+// Model, interval log, and pure aggregation live in Model.swift / Intervals.swift.
 
 // MARK: - Store (JSON persistence, immutable mutations)
 
 @MainActor final class Store: ObservableObject {
     @Published private(set) var todos: [Todo] = []
-    private let url: URL
+    @Published private(set) var workspaces: [Workspace] = []
+    @Published private(set) var intervals: [TrackedInterval] = []   // source of truth for tracked time
+    @Published var migrationError: String? = nil                     // non-nil freezes writes + shows a blocking alert
+
+    private let tasksURL, wsURL, intervalsURL, runtimeURL, v1BakURL: URL
+    private var heartbeat: Timer?
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("Docket", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("tasks.json")
+        tasksURL = dir.appendingPathComponent("tasks.json")
+        wsURL = dir.appendingPathComponent("workspaces.json")
+        intervalsURL = dir.appendingPathComponent("intervals.json")
+        runtimeURL = dir.appendingPathComponent("runtime.json")
+        v1BakURL = dir.appendingPathComponent("tasks.json.v1.bak")
+
+        let fm = FileManager.default
         // One-time migration from the "Tarefas" prototype folder.
         let legacy = base.appendingPathComponent("Tarefas/tasks.json")
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path), fm.fileExists(atPath: legacy.path) {
-            try? fm.copyItem(at: legacy, to: url)
+        if !fm.fileExists(atPath: tasksURL.path), fm.fileExists(atPath: legacy.path) {
+            try? fm.copyItem(at: legacy, to: tasksURL)
         }
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([Todo].self, from: data) {
-            todos = decoded
+
+        if let data = try? Data(contentsOf: wsURL),
+           let decoded = try? JSONDecoder().decode([Workspace].self, from: data) {
+            workspaces = decoded
+        }
+        // Existing interval log (empty on a machine that never migrated).
+        if let data = try? Data(contentsOf: intervalsURL),
+           let decoded = try? JSONDecoder().decode([TrackedInterval].self, from: data) {
+            intervals = decoded
+        }
+
+        // tasks.json: v2 is an object; v1 was a bare array.
+        var loadedVersion = 2
+        if let data = try? Data(contentsOf: tasksURL) {
+            if let file = try? JSONDecoder().decode(TasksFile.self, from: data) {
+                todos = file.tasks
+                loadedVersion = file.schemaVersion
+            } else if let bare = try? JSONDecoder().decode([Todo].self, from: data) {
+                todos = bare
+                loadedVersion = 1   // bare array → needs migration
+            }
+        }
+
+        if loadedVersion < 2 { runMigration(now: Date()) }
+
+        // Close intervals a crash / hard quit left open, using the last heartbeat.
+        if intervals.contains(where: { $0.end == nil && !$0.isSynthetic }) {
+            let last = (try? Data(contentsOf: runtimeURL))
+                .flatMap { try? JSONDecoder().decode(Runtime.self, from: $0) }?.lastHeartbeat
+            intervals = recoverOpenIntervals(intervals, lastHeartbeat: last, now: Date())
+            saveIntervals()
         }
     }
+
+    // MARK: Persistence
+
+    // ponytail: `.atomic` writes a temp file then renames — the required no-truncate semantics, from stdlib.
+    private func atomicSave<T: Encodable>(_ value: T, to url: URL) throws {
+        try JSONEncoder().encode(value).write(to: url, options: [.atomic])
+    }
+    private func saveIntervals() { try? atomicSave(intervals, to: intervalsURL) }
+    private func saveWorkspaces() { try? atomicSave(workspaces, to: wsURL) }
 
     private func apply(_ transform: ([Todo]) -> [Todo]) {
+        guard migrationError == nil else { return }
         todos = transform(todos)
-        if let data = try? JSONEncoder().encode(todos) { try? data.write(to: url) }
+        try? atomicSave(TasksFile(schemaVersion: 2, tasks: todos), to: tasksURL)
     }
 
-    func add(text: String, deadline: Date?) {
-        apply { [Todo(text: text, deadline: deadline)] + $0 }
+    // v1 → v2: back up, synthesize intervals, then commit both files. Abort atomically on any error.
+    private func runMigration(now: Date) {
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: tasksURL.path), !fm.fileExists(atPath: v1BakURL.path) {
+                try fm.copyItem(at: tasksURL, to: v1BakURL)   // never deleted
+            }
+            let synthetic = migrationIntervals(from: todos, now: now)
+            try atomicSave(synthetic, to: intervalsURL)
+            do {
+                try atomicSave(TasksFile(schemaVersion: 2, tasks: todos), to: tasksURL)
+            } catch {
+                try? fm.removeItem(at: intervalsURL)   // roll back so the next launch retries cleanly
+                throw error
+            }
+            intervals = synthetic
+        } catch {
+            migrationError = "Falha ao migrar seus dados (tasks.json v1 → v2):\n\(error.localizedDescription)\n\nNada foi apagado e seu tasks.json original está intacto. Feche o app e tente novamente."
+        }
+    }
+
+    // MARK: Interval helpers
+
+    // Workspace for a leaf: its own (top-level) or its parent's (subtask). nil = Inbox.
+    private func ownerWorkspace(of leafID: UUID) -> UUID? {
+        for t in todos {
+            if t.id == leafID { return t.workspaceId }
+            if t.subtasks.contains(where: { $0.id == leafID }) { return t.workspaceId }
+        }
+        return nil
+    }
+    private func node(_ id: UUID) -> Todo? {
+        for t in todos {
+            if t.id == id { return t }
+            if let s = t.subtasks.first(where: { $0.id == id }) { return s }
+        }
+        return nil
+    }
+    // The node's own id plus its subtasks' ids (completing/deleting a parent covers its subtasks).
+    private func leafIDs(of id: UUID) -> [UUID] {
+        guard let n = node(id) else { return [id] }
+        return [id] + n.subtasks.map(\.id)
+    }
+    private func closeOpen(for ids: [UUID], reason: StopReason, now: Date = Date()) {
+        guard migrationError == nil else { return }
+        let set = Set(ids)
+        intervals = intervals.map { iv in
+            guard iv.end == nil, set.contains(iv.taskID) else { return iv }
+            var n = iv; n.end = now; n.stopReason = reason; return n
+        }
+        saveIntervals()
+        stopHeartbeatIfIdle()
+    }
+
+    // MARK: Mutations
+
+    func add(text: String, deadline: Date?, workspaceId: UUID? = nil) {
+        apply { [Todo(text: text, deadline: deadline, workspaceId: workspaceId)] + $0 }
     }
 
     func addSub(parentId: UUID, text: String) {
-        let now = Date()
-        apply { modify(parentId, in: $0) { t in
-            copy(t) {
-                // Becomes a "parent": its time is now the subtasks', so pause its own timer.
-                if let s = t.startedAt { $0.activeSeconds += now.timeIntervalSince(s); $0.startedAt = nil }
-                $0.subtasks = t.subtasks + [Todo(text: text)]
-            }
-        } }
+        guard migrationError == nil else { return }
+        // Gaining its first subtask, a task stops self-tracking, so close its own timer.
+        closeOpen(for: [parentId], reason: .manual)
+        apply { modify(parentId, in: $0) { copy($0) { $0.subtasks = $0.subtasks + [Todo(text: text)] } } }
     }
 
-    // Starts one (task or subtask) and pauses everything else.
+    // Starts a task or subtask. Multiple timers may run at once (no auto-pause of others).
     func start(_ id: UUID) {
-        let now = Date()
-        apply { list in
-            let paused = list.map { foldRunning($0, now) }
-            return modify(id, in: paused) { copy($0) { $0.startedAt = now } }
-        }
+        guard migrationError == nil, !hasOpenInterval(intervals, id) else { return }
+        let iv = TrackedInterval(id: UUID(), taskID: id, workspaceID: ownerWorkspace(of: id),
+                                 start: Date(), end: nil, stopReason: nil, isSynthetic: false)
+        intervals = intervals + [iv]
+        saveIntervals()
+        startHeartbeat()
     }
 
-    func pause(_ id: UUID) {
-        let now = Date()
-        apply { modify(id, in: $0) { t in
-            guard let s = t.startedAt else { return t }
-            return copy(t) { $0.activeSeconds += now.timeIntervalSince(s); $0.startedAt = nil }
-        } }
-    }
+    func pause(_ id: UUID) { closeOpen(for: [id], reason: .manual) }
 
     func complete(_ id: UUID) {
+        guard migrationError == nil else { return }
         let now = Date()
+        closeOpen(for: leafIDs(of: id), reason: .completed, now: now)
         apply { modify(id, in: $0) { t in
-            copy(foldRunning(t, now)) {   // pause self + subtasks (preserving in-progress time)
+            copy(t) {
                 $0.completedAt = now
                 $0.subtasks = $0.subtasks.map { copy($0) { if $0.completedAt == nil { $0.completedAt = now } } }
             }
@@ -166,7 +172,74 @@ func foldRunning(_ t: Todo, _ now: Date) -> Todo {
 
     func reopen(_ id: UUID) { apply { modify(id, in: $0) { copy($0) { $0.completedAt = nil } } } }
     func setText(_ id: UUID, _ text: String) { apply { modify(id, in: $0) { copy($0) { $0.text = text } } } }
-    func delete(_ id: UUID) { apply { remove(id, from: $0) } }
+    func setNotes(_ id: UUID, _ notes: String) { apply { modify(id, in: $0) { copy($0) { $0.notes = notes } } } }
+
+    func delete(_ id: UUID) {
+        // Keep interval history (append-only) but close any open ones so a deleted
+        // running task can't leave a dangling interval behind.
+        closeOpen(for: leafIDs(of: id), reason: .manual)
+        apply { remove(id, from: $0) }
+    }
+
+    // MARK: Derived reads (UI asks the store, never the Todo's dead time fields)
+
+    func isRunning(_ id: UUID) -> Bool { hasOpenInterval(intervals, id) }
+    func isWorking(_ t: Todo) -> Bool { isRunning(t.id) || t.subtasks.contains { isRunning($0.id) } }
+    func hasRunningSub(_ t: Todo) -> Bool { t.subtasks.contains { isRunning($0.id) } }
+    func ownTracked(_ id: UUID, now: Date = Date()) -> TimeInterval { ownTrackedSeconds(id, in: intervals, now: now) }
+    func rollupTracked(_ t: Todo, now: Date = Date()) -> TimeInterval {
+        rollupTrackedSeconds(nodeID: t.id, subtaskIDs: t.subtasks.map(\.id), in: intervals, now: now)
+    }
+    func status(of t: Todo, now: Date = Date()) -> Status {
+        if t.completedAt != nil { return .done }
+        if isRunning(t.id) { return .running }
+        if ownTracked(t.id, now: now) > 0 { return .paused }
+        return .todo
+    }
+
+    // MARK: Heartbeat (crash safety)
+
+    private func startHeartbeat() {
+        guard heartbeat == nil else { return }
+        writeHeartbeat()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.writeHeartbeat() }
+        }
+    }
+    private func stopHeartbeatIfIdle() {
+        guard !intervals.contains(where: { $0.end == nil }) else { return }
+        heartbeat?.invalidate(); heartbeat = nil
+    }
+    private func writeHeartbeat() { try? atomicSave(Runtime(lastHeartbeat: Date()), to: runtimeURL) }
+
+    // MARK: Workspaces
+
+    @discardableResult
+    func addWorkspace(name: String) -> UUID {
+        let ws = Workspace(name: name)
+        workspaces = workspaces + [ws]
+        saveWorkspaces()
+        return ws.id
+    }
+
+    func renameWorkspace(_ id: UUID, _ name: String) {
+        workspaces = workspaces.map { ws in
+            guard ws.id == id else { return ws }
+            var n = ws; n.name = name; return n
+        }
+        saveWorkspaces()
+    }
+
+    // Removes the workspace; its tasks fall back to Inbox (never deleted).
+    func deleteWorkspace(_ id: UUID) {
+        workspaces = workspaces.filter { $0.id != id }
+        saveWorkspaces()
+        apply { $0.map { t in t.workspaceId == id ? copy(t) { $0.workspaceId = nil } : t } }
+    }
+
+    func setWorkspace(_ id: UUID, _ workspaceId: UUID?) {
+        apply { modify(id, in: $0) { copy($0) { $0.workspaceId = workspaceId } } }
+    }
 }
 
 // MARK: - Views
@@ -174,8 +247,77 @@ func foldRunning(_ t: Todo, _ now: Date) -> Todo {
 struct ContentView: View {
     @StateObject private var store = Store()
     @State private var tab = 0
+    @State private var selection: Filter? = .all
+
+    // Workspace create/rename dialog state.
+    @State private var addingWS = false
+    @State private var renamingWS = false
+    @State private var wsName = ""
+    @State private var renameTarget: Workspace? = nil
+
+    private var filter: Filter { selection ?? .all }
 
     var body: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            detail
+        }
+        .frame(minWidth: 720, minHeight: 580)
+        // Migration failed: block the app rather than risk writing partial data.
+        .alert("Não foi possível migrar seus dados", isPresented: .constant(store.migrationError != nil)) {
+            Button("Sair do app") { NSApp.terminate(nil) }
+        } message: {
+            Text(store.migrationError ?? "")
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: $selection) {
+            Label("All", systemImage: "tray.full").tag(Filter.all)
+            Label("Inbox", systemImage: "tray").tag(Filter.inbox)
+            Section("Workspaces") {
+                ForEach(store.workspaces) { ws in
+                    Label(ws.name, systemImage: "folder")
+                        .tag(Filter.workspace(ws.id))
+                        .contextMenu {
+                            Button("Rename") { renameTarget = ws; wsName = ws.name; renamingWS = true }
+                            Button("Delete", role: .destructive) {
+                                if selection == .workspace(ws.id) { selection = .all }
+                                store.deleteWorkspace(ws.id)
+                            }
+                        }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 320)
+        .safeAreaInset(edge: .bottom) {
+            Button { wsName = ""; addingWS = true } label: {
+                Label("New workspace", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderless)
+            .padding(10)
+            .alert("New workspace", isPresented: $addingWS) {
+                TextField("Name", text: $wsName)
+                Button("Create") {
+                    let n = wsName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !n.isEmpty { selection = .workspace(store.addWorkspace(name: n)) }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+        }
+        .alert("Rename workspace", isPresented: $renamingWS) {
+            TextField("Name", text: $wsName)
+            Button("Save") {
+                let n = wsName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let t = renameTarget, !n.isEmpty { store.renameWorkspace(t.id, n) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var detail: some View {
         VStack(spacing: 0) {
             Picker("", selection: $tab) {
                 Text("Active").tag(0)
@@ -186,28 +328,25 @@ struct ContentView: View {
             .padding(12)
             Divider()
             Group {
-                if tab == 0 { ActiveView(store: store) } else { DoneView(store: store) }
+                if tab == 0 { ActiveView(store: store, filter: filter) }
+                else { DoneView(store: store, filter: filter) }
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 520, minHeight: 580)
     }
 }
 
 struct ActiveView: View {
     @ObservedObject var store: Store
+    let filter: Filter
     @State private var text = ""
     @State private var hasDeadline = false
     @State private var deadline = Date()
-    @State private var now = Date()
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    private func working(_ t: Todo) -> Bool {
-        t.startedAt != nil || t.subtasks.contains { $0.startedAt != nil }
-    }
+    private func working(_ t: Todo) -> Bool { store.isWorking(t) }
     // Running (own or a subtask's) first; then newest first.
     private var active: [Todo] {
-        store.todos.filter { $0.completedAt == nil }.sorted { a, b in
+        store.todos.filter { $0.completedAt == nil && filter.matches($0) }.sorted { a, b in
             let wa = working(a), wb = working(b)
             if wa != wb { return wa }
             return a.createdAt > b.createdAt
@@ -245,13 +384,12 @@ struct ActiveView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(active) { TaskCard(store: store, task: $0, now: now) }
+                        ForEach(active) { TaskCard(store: store, task: $0) }
                     }
                     .padding(12)
                 }
             }
         }
-        .onReceive(timer) { now = $0 }
     }
 
     private var emptyState: some View {
@@ -266,7 +404,7 @@ struct ActiveView: View {
     private func add() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        store.add(text: t, deadline: hasDeadline ? deadline : nil)
+        store.add(text: t, deadline: hasDeadline ? deadline : nil, workspaceId: filter.workspaceId)
         text = ""; hasDeadline = false
     }
 }
@@ -282,21 +420,48 @@ struct IconButton: View {
     }
 }
 
+struct NotesEditor: View {
+    let title: String
+    @Binding var text: String
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            TextEditor(text: $text)
+                .font(.body)
+                .padding(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.gray.opacity(0.3)))
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") { onSave(text); dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 440, height: 320)
+    }
+}
+
 struct TaskCard: View {
     @ObservedObject var store: Store
     let task: Todo
-    let now: Date
     @State private var editing = false
     @State private var draft = ""
     @State private var expanded = false
     @State private var newSub = ""
+    @State private var editingNotes = false
+    @State private var notesDraft = ""
 
     private var dotColor: Color {
         if task.isParent {
-            if task.hasRunningSub { return .accentColor }
-            return task.totalSeconds > 0 ? .orange : .secondary
+            if store.hasRunningSub(task) { return .accentColor }
+            return store.rollupTracked(task) > 0 ? .orange : .secondary
         }
-        switch task.status {
+        switch store.status(of: task) {
         case .running: return .accentColor
         case .paused: return .orange
         default: return .secondary
@@ -311,29 +476,42 @@ struct TaskCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(task.text).fontWeight(.medium)
                         .onTapGesture(count: 2) { draft = task.text; editing = true }
-                    HStack(spacing: 12) {
-                        Label(dm(task.createdAt), systemImage: "calendar")
-                        if task.isParent {
-                            let agg = task.totalElapsed(asOf: now)
-                            Label(task.hasRunningSub ? fmtClock(agg) : fmtDur(agg), systemImage: "clock")
-                                .foregroundStyle(task.hasRunningSub ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                                .fontWeight(task.hasRunningSub ? .semibold : .regular)
-                                .monospacedDigit()
-                        } else if task.status == .running {
-                            Label(fmtClock(task.elapsed(asOf: now)), systemImage: "clock")
-                                .foregroundStyle(.tint).fontWeight(.semibold).monospacedDigit()
-                        } else if task.activeSeconds > 0 {
-                            Label(fmtDur(task.activeSeconds), systemImage: "clock").monospacedDigit()
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let now = ctx.date
+                        HStack(spacing: 12) {
+                            Label(dm(task.createdAt), systemImage: "calendar")
+                            if task.isParent {
+                                let agg = store.rollupTracked(task, now: now)
+                                let running = store.hasRunningSub(task)
+                                Label(running ? fmtClock(agg) : fmtDur(agg), systemImage: "clock")
+                                    .foregroundStyle(running ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                    .fontWeight(running ? .semibold : .regular)
+                                    .monospacedDigit()
+                            } else if store.isRunning(task.id) {
+                                Label(fmtClock(store.ownTracked(task.id, now: now)), systemImage: "clock")
+                                    .foregroundStyle(.tint).fontWeight(.semibold).monospacedDigit()
+                            } else if store.ownTracked(task.id) > 0 {
+                                Label(fmtDur(store.ownTracked(task.id)), systemImage: "clock").monospacedDigit()
+                            }
+                            if let dl = task.deadline {
+                                let overdue = dl < Calendar.current.startOfDay(for: now)
+                                Label(dm(dl), systemImage: "flag")
+                                    .foregroundStyle(overdue ? .red : .secondary)
+                                    .fontWeight(overdue ? .semibold : .regular)
+                            }
                         }
-                        if let dl = task.deadline {
-                            let overdue = dl < Calendar.current.startOfDay(for: now)
-                            Label(dm(dl), systemImage: "flag")
-                                .foregroundStyle(overdue ? .red : .secondary)
-                                .fontWeight(overdue ? .semibold : .regular)
-                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    if !task.notes.isEmpty {
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: "note.text")
+                            Text(task.notes).lineLimit(2)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .onTapGesture(count: 2) { notesDraft = task.notes; editingNotes = true }
+                    }
                 }
                 Spacer()
                 if !task.subtasks.isEmpty {
@@ -343,7 +521,7 @@ struct TaskCard: View {
                         .background(Capsule().fill(Color.gray.opacity(0.15)))
                 }
                 if !task.isParent {
-                    if task.status == .running {
+                    if store.isRunning(task.id) {
                         IconButton(icon: "pause.fill", help: "Pause") { store.pause(task.id) }
                     } else {
                         IconButton(icon: "play.fill", help: "Start") { store.start(task.id) }
@@ -357,7 +535,7 @@ struct TaskCard: View {
             }
             if expanded {
                 VStack(spacing: 6) {
-                    ForEach(task.subtasks) { SubtaskRow(store: store, task: $0, now: now) }
+                    ForEach(task.subtasks) { SubtaskRow(store: store, task: $0) }
                     HStack(spacing: 6) {
                         Image(systemName: "plus").font(.caption).foregroundStyle(.secondary)
                         TextField("New subtask…", text: $newSub)
@@ -376,12 +554,19 @@ struct TaskCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(task.status == .running ? Color.accentColor.opacity(0.6) : Color.gray.opacity(0.15),
-                              lineWidth: task.status == .running ? 1.5 : 1)
+                .strokeBorder(store.isRunning(task.id) ? Color.accentColor.opacity(0.6) : Color.gray.opacity(0.15),
+                              lineWidth: store.isRunning(task.id) ? 1.5 : 1)
         )
         .contextMenu {
             Button("Add subtask") { withAnimation { expanded = true } }
             Button("Edit") { draft = task.text; editing = true }
+            Button("Notes…") { notesDraft = task.notes; editingNotes = true }
+            Menu("Move to") {
+                Button("Inbox") { store.setWorkspace(task.id, nil) }
+                ForEach(store.workspaces) { ws in
+                    Button(ws.name) { store.setWorkspace(task.id, ws.id) }
+                }
+            }
             Button("Delete", role: .destructive) { store.delete(task.id) }
         }
         .alert("Edit task", isPresented: $editing) {
@@ -391,6 +576,9 @@ struct TaskCard: View {
                 if !t.isEmpty { store.setText(task.id, t) }
             }
             Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $editingNotes) {
+            NotesEditor(title: "Notes", text: $notesDraft) { store.setNotes(task.id, $0) }
         }
     }
 
@@ -406,12 +594,13 @@ struct TaskCard: View {
 struct SubtaskRow: View {
     @ObservedObject var store: Store
     let task: Todo
-    let now: Date
     @State private var editing = false
     @State private var draft = ""
+    @State private var editingNotes = false
+    @State private var notesDraft = ""
 
     private var dotColor: Color {
-        switch task.status {
+        switch store.status(of: task) {
         case .running: return .accentColor
         case .paused: return .orange
         case .done: return .green
@@ -420,23 +609,29 @@ struct SubtaskRow: View {
     }
 
     var body: some View {
+        let done = task.completedAt != nil
         HStack(spacing: 8) {
             Circle().fill(dotColor).frame(width: 7, height: 7)
             Text(task.text)
-                .strikethrough(task.status == .done)
-                .foregroundStyle(task.status == .done ? .secondary : .primary)
+                .strikethrough(done)
+                .foregroundStyle(done ? .secondary : .primary)
                 .onTapGesture(count: 2) { draft = task.text; editing = true }
-            if task.status == .running {
-                Text(fmtClock(task.elapsed(asOf: now)))
-                    .font(.caption).monospacedDigit().fontWeight(.semibold).foregroundStyle(.tint)
-            } else if task.activeSeconds > 0 {
-                Text(fmtDur(task.activeSeconds)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            if store.isRunning(task.id) {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    Text(fmtClock(store.ownTracked(task.id, now: ctx.date)))
+                        .font(.caption).monospacedDigit().fontWeight(.semibold).foregroundStyle(.tint)
+                }
+            } else if store.ownTracked(task.id) > 0 {
+                Text(fmtDur(store.ownTracked(task.id))).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if !task.notes.isEmpty {
+                Image(systemName: "note.text").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
-            if task.status == .done {
+            if done {
                 IconButton(icon: "arrow.uturn.left", help: "Reopen") { store.reopen(task.id) }
             } else {
-                if task.status == .running {
+                if store.isRunning(task.id) {
                     IconButton(icon: "pause.fill", help: "Pause") { store.pause(task.id) }
                 } else {
                     IconButton(icon: "play.fill", help: "Start") { store.start(task.id) }
@@ -448,6 +643,7 @@ struct SubtaskRow: View {
         .font(.callout)
         .contextMenu {
             Button("Edit") { draft = task.text; editing = true }
+            Button("Notes…") { notesDraft = task.notes; editingNotes = true }
             Button("Delete", role: .destructive) { store.delete(task.id) }
         }
         .alert("Edit subtask", isPresented: $editing) {
@@ -458,15 +654,19 @@ struct SubtaskRow: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .sheet(isPresented: $editingNotes) {
+            NotesEditor(title: "Notes", text: $notesDraft) { store.setNotes(task.id, $0) }
+        }
     }
 }
 
 struct DoneView: View {
     @ObservedObject var store: Store
+    let filter: Filter
 
     private var groups: [(day: Date, items: [Todo])] {
         let done = store.todos.compactMap { t -> (Date, Todo)? in
-            guard let c = t.completedAt else { return nil }
+            guard let c = t.completedAt, filter.matches(t) else { return nil }
             return (Calendar.current.startOfDay(for: c), t)
         }
         return Dictionary(grouping: done, by: { $0.0 })
@@ -491,7 +691,7 @@ struct DoneView: View {
                                 Text("· \(g.items.count) task\(g.items.count == 1 ? "" : "s")")
                                     .font(.subheadline).foregroundStyle(.secondary)
                                 Spacer()
-                                Label(fmtDur(g.items.reduce(0) { $0 + $1.totalSeconds }), systemImage: "clock")
+                                Label(fmtDur(g.items.reduce(0) { $0 + store.rollupTracked($1) }), systemImage: "clock")
                                     .font(.subheadline).foregroundStyle(.tint).monospacedDigit()
                             }
                             ForEach(g.items) { DoneCard(store: store, task: $0) }
@@ -522,7 +722,7 @@ struct DoneCard: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Label(fmtDur(task.totalSeconds), systemImage: "clock")
+                Label(fmtDur(store.rollupTracked(task)), systemImage: "clock")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 IconButton(icon: "arrow.uturn.left", help: "Reopen") { store.reopen(task.id) }
                 IconButton(icon: "trash", help: "Delete") { store.delete(task.id) }
@@ -535,8 +735,8 @@ struct DoneCard: View {
                                 .font(.caption2).foregroundStyle(sub.completedAt != nil ? .green : .secondary)
                             Text(sub.text).font(.caption).foregroundStyle(.secondary)
                             Spacer()
-                            if sub.activeSeconds > 0 {
-                                Text(fmtDur(sub.activeSeconds)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            if store.ownTracked(sub.id) > 0 {
+                                Text(fmtDur(store.ownTracked(sub.id))).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                     }

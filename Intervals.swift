@@ -1,0 +1,68 @@
+import Foundation
+
+// Pure functions over the interval log. No FileManager, no Date(), no SwiftUI.
+// "now" is always injected so these are deterministic and testable.
+
+// Is a leaf currently running (has an open interval)?
+func hasOpenInterval(_ intervals: [TrackedInterval], _ taskID: UUID) -> Bool {
+    intervals.contains { $0.taskID == taskID && $0.end == nil }
+}
+
+// Raw total for one leaf: sum of all its intervals (synthetic included).
+// A running interval counts up to `now`.
+func ownTrackedSeconds(_ taskID: UUID, in intervals: [TrackedInterval], now: Date) -> TimeInterval {
+    intervals.reduce(0) { acc, iv in
+        guard iv.taskID == taskID else { return acc }
+        let end = iv.end ?? now
+        return acc + max(0, end.timeIntervalSince(iv.start))
+    }
+}
+
+// Displayed total for a node. Leaf: its own time. Parent: its own residual
+// (v1 tasks could accrue time before their first subtask) plus each subtask's own
+// time. own and subtask intervals are disjoint sets, so this never double-counts —
+// and it reproduces v1's `activeSeconds + Σ subtasks.activeSeconds` exactly.
+func rollupTrackedSeconds(nodeID: UUID, subtaskIDs: [UUID], in intervals: [TrackedInterval], now: Date) -> TimeInterval {
+    ownTrackedSeconds(nodeID, in: intervals, now: now)
+        + subtaskIDs.reduce(0) { $0 + ownTrackedSeconds($1, in: intervals, now: now) }
+}
+
+// One synthetic interval per node (task or subtask) that carried v1 time.
+// end = completedAt if present, else now; start = end - elapsed.
+func migrationIntervals(from todos: [Todo], now: Date) -> [TrackedInterval] {
+    func walk(_ t: Todo, workspaceID: UUID?) -> [TrackedInterval] {
+        var out: [TrackedInterval] = []
+        let elapsed = t.elapsed(asOf: now)
+        if elapsed > 0 {
+            let end = t.completedAt ?? now
+            out.append(TrackedInterval(
+                id: UUID(),
+                taskID: t.id,
+                workspaceID: workspaceID,
+                start: end.addingTimeInterval(-elapsed),
+                end: end,
+                stopReason: .migrated,
+                isSynthetic: true
+            ))
+        }
+        // Subtasks inherit the parent's workspace (they have no own workspaceId).
+        out.append(contentsOf: t.subtasks.flatMap { walk($0, workspaceID: workspaceID) })
+        return out
+    }
+    return todos.flatMap { walk($0, workspaceID: $0.workspaceId) }
+}
+
+// Close intervals left open by a previous run (a crash / hard quit). Synthetic
+// intervals are never open, so they pass through untouched. end = lastHeartbeat,
+// clamped to not precede start; if there's no heartbeat, collapse to zero length
+// rather than invent duration.
+func recoverOpenIntervals(_ intervals: [TrackedInterval], lastHeartbeat: Date?, now: Date) -> [TrackedInterval] {
+    intervals.map { iv in
+        guard iv.end == nil, !iv.isSynthetic else { return iv }
+        let end = max(iv.start, lastHeartbeat ?? iv.start)
+        var n = iv
+        n.end = end
+        n.stopReason = .crashRecovered
+        return n
+    }
+}
