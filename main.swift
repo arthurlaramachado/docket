@@ -87,7 +87,7 @@ struct ContentView: View {
         }
     }
 
-    private var overdueCount: Int { overdueTasks(store.todos, now: Date()).count }
+    private var overdueCount: Int { overdueTasks(store.todos, now: Date()).filter { filter.matches($0) }.count }
 
     private var detail: some View {
         VStack(spacing: 0) {
@@ -542,39 +542,25 @@ struct DoneCard: View {
 
 struct OverdueView: View {
     @ObservedObject var store: Store
-    let filter: Filter
-    @State private var allWorkspaces = true   // default: overdue anywhere — that's the one you forgot
+    let filter: Filter   // follows the sidebar selection, like the Done tab
 
     private var items: [Todo] {
-        let all = overdueTasks(store.todos, now: Date())
-        return allWorkspaces ? all : all.filter { filter.matches($0) }
+        overdueTasks(store.todos, now: Date()).filter { filter.matches($0) }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("", selection: $allWorkspaces) {
-                    Text("All workspaces").tag(true)
-                    Text("This workspace").tag(false)
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 320)
-                Spacer()
+        if items.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "checkmark.seal").font(.largeTitle).foregroundStyle(.tertiary)
+                Text("Nothing overdue").foregroundStyle(.secondary)
             }
-            .padding(12)
-            Divider()
-            if items.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "checkmark.seal").font(.largeTitle).foregroundStyle(.tertiary)
-                    Text("Nothing overdue").foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(items) { OverdueRow(store: store, task: $0) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(items) { OverdueRow(store: store, task: $0) }
-                    }
-                    .padding(12)
-                }
+                .padding(12)
             }
         }
     }

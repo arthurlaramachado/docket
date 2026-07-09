@@ -108,6 +108,16 @@ import Foundation
         assert(od.count == 2, "only incomplete past-due tasks, got \(od.count)")
         assert(od[0].text == "late-3d" && od[1].text == "late-1d", "most overdue first")
 
+        // due today: deadline lands on today's calendar day, incomplete.
+        let noon = Calendar.current.startOfDay(for: base).addingTimeInterval(12 * 3600)
+        let dueT = dueTodayTasks([
+            todo("today-am", Calendar.current.startOfDay(for: base).timeIntervalSince(base) + 3600),  // 01:00 today
+            todo("yesterday", -1 * 86400),
+            todo("tomorrow", 86400),
+            todo("today-done", Calendar.current.startOfDay(for: base).timeIntervalSince(base) + 7200, done: true),
+        ], now: noon)
+        assert(dueT.count == 1 && dueT[0].text == "today-am", "only incomplete tasks due today, got \(dueT.map(\.text))")
+
         print("✅ all interval checks passed")
     }
 }

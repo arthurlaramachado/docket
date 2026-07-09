@@ -70,6 +70,14 @@ func overdueTasks(_ todos: [Todo], now: Date) -> [Todo] {
         .sorted { ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
 }
 
+// Incomplete tasks whose deadline falls on today.
+func dueTodayTasks(_ todos: [Todo], now: Date) -> [Todo] {
+    let cal = Calendar.current
+    let start = cal.startOfDay(for: now)
+    let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
+    return todos.filter { $0.completedAt == nil && ($0.deadline.map { $0 >= start && $0 < end } ?? false) }
+}
+
 // Per-app focus totals over the given intervals, largest first. Grouped by
 // bundleID; carries a display name. Zero-length samples are ignored.
 func appFocusBreakdown(intervalIDs: Set<UUID>, in focus: [AppFocusSample], now: Date) -> [(bundleID: String, appName: String, seconds: TimeInterval)] {

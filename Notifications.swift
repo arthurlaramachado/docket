@@ -61,12 +61,16 @@ extension Store {
         let cal = Calendar.current
         var requests: [UNNotificationRequest] = []
 
-        // 1. Daily summary of overdue tasks (only when there are any).
+        // 1. Daily summary of overdue + due-today tasks (only when there are any).
         let overdue = overdueTasks(todos, now: now)
-        if !overdue.isEmpty {
+        let dueToday = dueTodayTasks(todos, now: now)
+        if !overdue.isEmpty || !dueToday.isEmpty {
+            var parts: [String] = []
+            if !overdue.isEmpty { parts.append(overdue.count == 1 ? "1 vencida" : "\(overdue.count) vencidas") }
+            if !dueToday.isEmpty { parts.append(dueToday.count == 1 ? "1 vence hoje" : "\(dueToday.count) vencem hoje") }
             let c = UNMutableNotificationContent()
-            c.title = "Tarefas vencidas"
-            c.body = overdue.count == 1 ? "1 tarefa vencida" : "\(overdue.count) tarefas vencidas"
+            c.title = "Tarefas pendentes"
+            c.body = parts.joined(separator: " · ")
             c.sound = .default
             var comps = DateComponents(); comps.hour = minutes / 60; comps.minute = minutes % 60
             let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
