@@ -62,6 +62,14 @@ func closeOpenIntervals(_ intervals: [TrackedInterval], taskIDs ids: Set<UUID>, 
     }
 }
 
+// Incomplete tasks whose deadline fell before today, most overdue first.
+func overdueTasks(_ todos: [Todo], now: Date) -> [Todo] {
+    let today = Calendar.current.startOfDay(for: now)
+    return todos
+        .filter { $0.completedAt == nil && ($0.deadline.map { $0 < today } ?? false) }
+        .sorted { ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
+}
+
 // Per-app focus totals over the given intervals, largest first. Grouped by
 // bundleID; carries a display name. Zero-length samples are ignored.
 func appFocusBreakdown(intervalIDs: Set<UUID>, in focus: [AppFocusSample], now: Date) -> [(bundleID: String, appName: String, seconds: TimeInterval)] {

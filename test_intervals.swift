@@ -90,6 +90,24 @@ import Foundation
         let recF = recoverOpenFocus([fs(X2, "com.chrome", "Chrome", 1_000, nil)], lastHeartbeat: t(3_000), now: now)
         assert(recF[0].end == t(3_000), "open focus recovered to heartbeat")
 
+        // overdue: incomplete tasks past due, most overdue first; excludes future/none/completed.
+        let base = t(10_000_000)
+        func todo(_ text: String, _ deadlineOffset: TimeInterval?, done: Bool = false) -> Todo {
+            var x = Todo(text: text)
+            if let o = deadlineOffset { x.deadline = base.addingTimeInterval(o) }
+            if done { x.completedAt = base }
+            return x
+        }
+        let od = overdueTasks([
+            todo("future", 2 * 86400),
+            todo("no-due", nil),
+            todo("late-3d", -3 * 86400),
+            todo("late-1d", -1 * 86400),
+            todo("done-old", -5 * 86400, done: true),
+        ], now: base)
+        assert(od.count == 2, "only incomplete past-due tasks, got \(od.count)")
+        assert(od[0].text == "late-3d" && od[1].text == "late-1d", "most overdue first")
+
         print("✅ all interval checks passed")
     }
 }

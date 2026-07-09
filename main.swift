@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 
 // Model / intervals in Model.swift + Intervals.swift; Store in Store.swift; Settings in Settings.swift.
 
@@ -86,21 +87,31 @@ struct ContentView: View {
         }
     }
 
+    private var overdueCount: Int { overdueTasks(store.todos, now: Date()).count }
+
     private var detail: some View {
         VStack(spacing: 0) {
             Picker("", selection: $tab) {
                 Text("Active").tag(0)
-                Text("Done").tag(1)
+                Text(overdueCount > 0 ? "Overdue (\(overdueCount))" : "Overdue").tag(1)
+                Text("Done").tag(2)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(12)
             Divider()
             Group {
-                if tab == 0 { ActiveView(store: store, filter: filter) }
-                else { DoneView(store: store, filter: filter) }
+                switch tab {
+                case 1: OverdueView(store: store, filter: filter)
+                case 2: DoneView(store: store, filter: filter)
+                default: ActiveView(store: store, filter: filter)
+                }
             }
             .background(Color(nsColor: .windowBackgroundColor))
+        }
+        // A notification tap asked to open the Overdue tab.
+        .onChange(of: store.jumpToOverdue) { _, jump in
+            if jump { tab = 1; store.jumpToOverdue = false }
         }
     }
 }
@@ -529,6 +540,95 @@ struct DoneCard: View {
     }
 }
 
+struct OverdueView: View {
+    @ObservedObject var store: Store
+    let filter: Filter
+    @State private var allWorkspaces = true   // default: overdue anywhere — that's the one you forgot
+
+    private var items: [Todo] {
+        let all = overdueTasks(store.todos, now: Date())
+        return allWorkspaces ? all : all.filter { filter.matches($0) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("", selection: $allWorkspaces) {
+                    Text("All workspaces").tag(true)
+                    Text("This workspace").tag(false)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 320)
+                Spacer()
+            }
+            .padding(12)
+            Divider()
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal").font(.largeTitle).foregroundStyle(.tertiary)
+                    Text("Nothing overdue").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(items) { OverdueRow(store: store, task: $0) }
+                    }
+                    .padding(12)
+                }
+            }
+        }
+    }
+}
+
+struct OverdueRow: View {
+    @ObservedObject var store: Store
+    let task: Todo
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(.red).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(task.text).fontWeight(.medium)
+                if let d = task.deadline {
+                    Label(overdueLabel(d), systemImage: "flag").font(.caption).foregroundStyle(.red)
+                }
+            }
+            Spacer()
+            if !task.isParent {
+                if store.isRunning(task.id) {
+                    IconButton(icon: "pause.fill", help: "Pause") { store.pause(task.id) }
+                } else {
+                    IconButton(icon: "play.fill", help: "Start") { store.start(task.id) }
+                }
+            }
+            Menu {
+                Button("Adiar 1 dia") { snooze(1) }
+                Button("Adiar 1 semana") { snooze(7) }
+                Button("Limpar prazo") { store.setDeadline(task.id, nil) }
+            } label: {
+                Image(systemName: "calendar.badge.clock").frame(width: 24, height: 24)
+            }
+            .menuStyle(.borderlessButton).fixedSize().help("Adiar / limpar prazo")
+            IconButton(icon: "checkmark", help: "Complete") { store.complete(task.id) }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.red.opacity(0.25)))
+    }
+
+    private func snooze(_ days: Int) {
+        let base = Calendar.current.startOfDay(for: Date())
+        store.setDeadline(task.id, Calendar.current.date(byAdding: .day, value: days, to: base))
+    }
+    private func overdueLabel(_ d: Date) -> String {
+        let cal = Calendar.current
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: Date())).day ?? 0
+        if days <= 0 { return "vence hoje" }
+        if days == 1 { return "venceu ontem" }
+        return "venceu há \(days) dias"
+    }
+}
+
 // Horizontal "where did my focus go" bar for a task: proportional segments + caption.
 struct FocusBar: View {
     let breakdown: [(bundleID: String, appName: String, seconds: TimeInterval)]
@@ -625,8 +725,40 @@ struct DocketApp: App {
     }
 }
 
-// Owns the one lifecycle hook a WindowGroup can't express: close open timers on quit.
-final class AppDelegate: NSObject, NSApplicationDelegate {
+// Lifecycle hooks a WindowGroup can't express: close timers on quit, route notifications.
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     weak var store: Store?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+    }
     func applicationWillTerminate(_ notification: Notification) { store?.closeOnQuit() }
+
+    // Show reminders even when Docket is frontmost.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+    // Handle taps and the "Começar agora" / "Adiar 1 dia" actions.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = (response.notification.request.content.userInfo["taskID"] as? String).flatMap(UUID.init)
+        let action = response.actionIdentifier
+        Task { @MainActor in
+            switch action {
+            case NotificationID.startAction:
+                if let id { store?.start(id) }
+            case NotificationID.snoozeAction:
+                if let id {
+                    let base = Calendar.current.startOfDay(for: Date())
+                    store?.setDeadline(id, Calendar.current.date(byAdding: .day, value: 1, to: base))
+                }
+            case UNNotificationDefaultActionIdentifier:
+                store?.jumpToOverdue = true
+            default:
+                break
+            }
+            completionHandler()
+        }
+    }
 }

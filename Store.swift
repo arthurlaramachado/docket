@@ -11,6 +11,8 @@ import CoreGraphics
     @Published private(set) var focus: [AppFocusSample] = []         // which app was frontmost during each interval
     @Published var migrationError: String? = nil                     // non-nil freezes writes + shows a blocking alert
     @Published var prompt: PausePrompt? = nil                        // non-blocking "welcome back" banner
+    @Published var jumpToOverdue = false                             // set when a notification tap should open the Overdue tab
+    @Published var notificationsDenied = false                       // set when the user declined the permission prompt
 
     private let tasksURL, wsURL, intervalsURL, runtimeURL, v1BakURL, focusURL: URL
     private var heartbeat: Timer?
@@ -79,6 +81,8 @@ import CoreGraphics
         if runtime?.pendingGap != nil { persistRuntime(heartbeat: Date()) }
 
         startActivityMonitoring()
+        updateDockBadge()
+        configureNotifications()
     }
 
     // MARK: Persistence
@@ -98,6 +102,8 @@ import CoreGraphics
         guard migrationError == nil else { return }
         todos = transform(todos)
         try? atomicSave(TasksFile(schemaVersion: 2, tasks: todos), to: tasksURL)
+        updateDockBadge()
+        scheduleNotificationsIfEnabled()   // deadlines/completion changed → refresh pending reminders
     }
 
     // v1 → v2: back up, synthesize intervals, then commit both files. Abort atomically on any error.
@@ -199,6 +205,7 @@ import CoreGraphics
 
     func reopen(_ id: UUID) { apply { modify(id, in: $0) { copy($0) { $0.completedAt = nil } } } }
     func setText(_ id: UUID, _ text: String) { apply { modify(id, in: $0) { copy($0) { $0.text = text } } } }
+    func setDeadline(_ id: UUID, _ deadline: Date?) { apply { modify(id, in: $0) { copy($0) { $0.deadline = deadline } } } }
     func setNotes(_ id: UUID, _ notes: String) { apply { modify(id, in: $0) { copy($0) { $0.notes = notes } } } }
 
     func delete(_ id: UUID) {
