@@ -302,6 +302,8 @@ struct TaskCard: View {
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
             }
+            let focus = store.focusBreakdown(task)
+            if !focus.isEmpty { FocusBar(breakdown: focus).padding(.leading, 19) }
             if expanded {
                 VStack(spacing: 6) {
                     ForEach(task.subtasks) { SubtaskRow(store: store, task: $0) }
@@ -496,6 +498,8 @@ struct DoneCard: View {
                 IconButton(icon: "arrow.uturn.left", help: "Reopen") { store.reopen(task.id) }
                 IconButton(icon: "trash", help: "Delete") { store.delete(task.id) }
             }
+            let focus = store.focusBreakdown(task)
+            if !focus.isEmpty { FocusBar(breakdown: focus).padding(.leading, 28) }
             if !task.subtasks.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(task.subtasks) { sub in
@@ -522,6 +526,43 @@ struct DoneCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10).strokeBorder(Color.gray.opacity(0.15), lineWidth: 1)
         )
+    }
+}
+
+// Horizontal "where did my focus go" bar for a task: proportional segments + caption.
+struct FocusBar: View {
+    let breakdown: [(bundleID: String, appName: String, seconds: TimeInterval)]
+    private let palette: [Color] = [.blue, .purple, .teal, .orange, .pink, .green]
+
+    var body: some View {
+        let total = breakdown.reduce(0) { $0 + $1.seconds }
+        if total > 0 {
+            let top = Array(breakdown.prefix(4))
+            let othersSecs = max(0, total - top.reduce(0) { $0 + $1.seconds })
+            VStack(alignment: .leading, spacing: 3) {
+                GeometryReader { geo in
+                    HStack(spacing: 1) {
+                        ForEach(Array(top.enumerated()), id: \.offset) { i, item in
+                            palette[i % palette.count]
+                                .frame(width: max(2, geo.size.width * item.seconds / total))
+                        }
+                        if othersSecs > 0 { Color.gray.opacity(0.35) }
+                    }
+                }
+                .frame(height: 5)
+                .clipShape(Capsule())
+                Text(caption(top: top, othersSecs: othersSecs, total: total))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    private func caption(top: [(bundleID: String, appName: String, seconds: TimeInterval)],
+                         othersSecs: TimeInterval, total: TimeInterval) -> String {
+        func pct(_ s: TimeInterval) -> Int { Int((s / total * 100).rounded()) }
+        var parts = top.map { "\($0.appName) \(pct($0.seconds))%" }
+        if othersSecs > 0 { parts.append("outros \(pct(othersSecs))%") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -580,7 +621,7 @@ struct DocketApp: App {
         WindowGroup {
             ContentView(store: store).onAppear { appDelegate.store = store }
         }
-        Settings { SettingsView() }
+        Settings { SettingsView(store: store) }
     }
 }
 

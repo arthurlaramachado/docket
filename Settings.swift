@@ -8,26 +8,31 @@ enum DocketSettings {
         static let sleep = "autoPauseSleep"
         static let lock = "autoPauseLock"
         static let idleMinutes = "idleThresholdMinutes"
+        static let focus = "collectAppFocus"
     }
 
     // Defaults are registered at launch, so an unset key reads as "on" / 5 min.
     static let defaults: [String: Any] = [
-        Key.idle: true, Key.sleep: true, Key.lock: true, Key.idleMinutes: 5.0,
+        Key.idle: true, Key.sleep: true, Key.lock: true, Key.idleMinutes: 5.0, Key.focus: true,
     ]
 
     static var idleEnabled: Bool { UserDefaults.standard.bool(forKey: Key.idle) }
     static var sleepEnabled: Bool { UserDefaults.standard.bool(forKey: Key.sleep) }
     static var lockEnabled: Bool { UserDefaults.standard.bool(forKey: Key.lock) }
+    static var focusEnabled: Bool { UserDefaults.standard.bool(forKey: Key.focus) }
     static var idleThreshold: TimeInterval {
         max(60, UserDefaults.standard.double(forKey: Key.idleMinutes) * 60)   // floor at 1 min
     }
 }
 
 struct SettingsView: View {
+    @ObservedObject var store: Store
     @AppStorage(DocketSettings.Key.idle) private var idle = true
     @AppStorage(DocketSettings.Key.sleep) private var sleep = true
     @AppStorage(DocketSettings.Key.lock) private var lock = true
     @AppStorage(DocketSettings.Key.idleMinutes) private var idleMinutes = 5.0
+    @AppStorage(DocketSettings.Key.focus) private var focus = true
+    @State private var confirmClear = false
 
     var body: some View {
         Form {
@@ -41,8 +46,18 @@ struct SettingsView: View {
                 Toggle("…o Mac entrar em repouso", isOn: $sleep)
                 Toggle("…a tela for bloqueada", isOn: $lock)
             }
+            Section("Foco por app") {
+                Toggle("Registrar o app em foco durante o timer", isOn: $focus)
+                Text("Guarda apenas o nome do app em primeiro plano (ex.: Xcode, Slack), e só enquanto um timer está rodando. Nunca coleta títulos de janela, URLs ou conteúdo. Fica só neste Mac, em focus.json — o app não faz nenhuma conexão de rede.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Apagar todos os dados de foco", role: .destructive) { confirmClear = true }
+                    .confirmationDialog("Apagar todos os dados de foco?", isPresented: $confirmClear, titleVisibility: .visible) {
+                        Button("Apagar", role: .destructive) { store.clearFocusData() }
+                        Button("Cancelar", role: .cancel) {}
+                    }
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 400, height: 240)
+        .frame(width: 430, height: 420)
     }
 }

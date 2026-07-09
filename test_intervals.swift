@@ -69,6 +69,27 @@ import Foundation
         let clamped = closeOpenIntervals([iv(A, 9_000, nil)], taskIDs: [A], at: t(1_000), reason: .idle)
         assert(clamped[0].end == t(9_000), "end clamped to start")
 
+        // app-focus breakdown: group by bundle across a task's intervals, largest first.
+        let X1 = UUID(), X2 = UUID()
+        func fs(_ iv: UUID, _ bundle: String, _ name: String, _ start: TimeInterval, _ end: TimeInterval?) -> AppFocusSample {
+            AppFocusSample(intervalID: iv, bundleID: bundle, appName: name, start: t(start), end: end.map(t))
+        }
+        let samples = [
+            fs(X1, "com.xcode", "Xcode", 0, 100),
+            fs(X1, "com.slack", "Slack", 100, 150),
+            fs(X2, "com.xcode", "Xcode", 200, 230),
+            fs(X2, "com.chrome", "Chrome", 9_950, nil),   // open → counts to now (t10000) = 50
+        ]
+        let bd = appFocusBreakdown(intervalIDs: [X1, X2], in: samples, now: now)
+        assert(bd.count == 3, "3 distinct apps")
+        assert(bd[0].appName == "Xcode" && abs(bd[0].seconds - 130) < 0.001, "Xcode 100+30=130, largest first")
+        assert(bd.first { $0.bundleID == "com.chrome" }!.seconds == 50, "open sample counts to now")
+        let onlyX1 = appFocusBreakdown(intervalIDs: [X1], in: samples, now: now)
+        assert(onlyX1.count == 2 && abs(onlyX1[0].seconds - 100) < 0.001, "scoped to X1's intervals")
+
+        let recF = recoverOpenFocus([fs(X2, "com.chrome", "Chrome", 1_000, nil)], lastHeartbeat: t(3_000), now: now)
+        assert(recF[0].end == t(3_000), "open focus recovered to heartbeat")
+
         print("✅ all interval checks passed")
     }
 }

@@ -8,10 +8,11 @@ import CoreGraphics
     @Published private(set) var todos: [Todo] = []
     @Published private(set) var workspaces: [Workspace] = []
     @Published private(set) var intervals: [TrackedInterval] = []   // source of truth for tracked time
+    @Published private(set) var focus: [AppFocusSample] = []         // which app was frontmost during each interval
     @Published var migrationError: String? = nil                     // non-nil freezes writes + shows a blocking alert
     @Published var prompt: PausePrompt? = nil                        // non-blocking "welcome back" banner
 
-    private let tasksURL, wsURL, intervalsURL, runtimeURL, v1BakURL: URL
+    private let tasksURL, wsURL, intervalsURL, runtimeURL, v1BakURL, focusURL: URL
     private var heartbeat: Timer?
     private var idleTimer: Timer?
     private var observers: [NSObjectProtocol] = []
@@ -27,6 +28,7 @@ import CoreGraphics
         intervalsURL = dir.appendingPathComponent("intervals.json")
         runtimeURL = dir.appendingPathComponent("runtime.json")
         v1BakURL = dir.appendingPathComponent("tasks.json.v1.bak")
+        focusURL = dir.appendingPathComponent("focus.json")
 
         let fm = FileManager.default
         // One-time migration from the "Tarefas" prototype folder.
@@ -43,6 +45,10 @@ import CoreGraphics
         if let data = try? Data(contentsOf: intervalsURL),
            let decoded = try? JSONDecoder().decode([TrackedInterval].self, from: data) {
             intervals = decoded
+        }
+        if let data = try? Data(contentsOf: focusURL),
+           let decoded = try? JSONDecoder().decode([AppFocusSample].self, from: data) {
+            focus = decoded
         }
 
         // tasks.json: v2 is an object; v1 was a bare array.
@@ -65,6 +71,10 @@ import CoreGraphics
             intervals = recoverOpenIntervals(intervals, lastHeartbeat: runtime?.lastHeartbeat, now: Date())
             saveIntervals()
         }
+        if focus.contains(where: { $0.end == nil }) {
+            focus = recoverOpenFocus(focus, lastHeartbeat: runtime?.lastHeartbeat, now: Date())
+            saveFocus()
+        }
         // A gap left pending by a quit-during-idle: default is to discard (interval already truncated).
         if runtime?.pendingGap != nil { persistRuntime(heartbeat: Date()) }
 
@@ -79,6 +89,7 @@ import CoreGraphics
     }
     private func saveIntervals() { try? atomicSave(intervals, to: intervalsURL) }
     private func saveWorkspaces() { try? atomicSave(workspaces, to: wsURL) }
+    private func saveFocus() { try? atomicSave(focus, to: focusURL) }
     private func persistRuntime(heartbeat: Date) {
         try? atomicSave(Runtime(lastHeartbeat: heartbeat, pendingGap: pendingGap), to: runtimeURL)
     }
@@ -134,13 +145,18 @@ import CoreGraphics
     }
     private func openInterval(for id: UUID, at start: Date) {
         guard node(id) != nil, !hasOpenInterval(intervals, id) else { return }
-        intervals = intervals + [TrackedInterval(id: UUID(), taskID: id, workspaceID: ownerWorkspace(of: id),
-                                                 start: start, end: nil, stopReason: nil, isSynthetic: false)]
+        let iv = TrackedInterval(id: UUID(), taskID: id, workspaceID: ownerWorkspace(of: id),
+                                 start: start, end: nil, stopReason: nil, isSynthetic: false)
+        intervals = intervals + [iv]
+        openFocus(for: iv.id, at: start)
     }
     // Close every open interval among `ids`. end is clamped so it can never precede start.
     private func closeOpen(for ids: [UUID], reason: StopReason, now: Date = Date()) {
         guard migrationError == nil else { return }
-        intervals = closeOpenIntervals(intervals, taskIDs: Set(ids), at: now, reason: reason)
+        let set = Set(ids)
+        let closingIntervalIDs = Set(intervals.filter { $0.end == nil && set.contains($0.taskID) }.map(\.id))
+        intervals = closeOpenIntervals(intervals, taskIDs: set, at: now, reason: reason)
+        closeFocus(for: closingIntervalIDs, at: now)
         saveIntervals()
         updateMonitors()
     }
@@ -244,6 +260,48 @@ import CoreGraphics
         // Screen lock/unlock: undocumented but stable for a decade. If they don't fire, idle covers it.
         on(dnc, Notification.Name("com.apple.screenIsLocked")) { [weak self] in if DocketSettings.lockEnabled { self?.suspend(.screenLocked) } }
         on(dnc, Notification.Name("com.apple.screenIsUnlocked")) { [weak self] in self?.offerResume() }
+        // Frontmost-app changes → app-focus tracking (only while a timer runs).
+        on(ws, NSWorkspace.didActivateApplicationNotification) { [weak self] in self?.onFocusChange(at: Date()) }
+    }
+
+    // MARK: App focus (only the frontmost app name — never window titles/content)
+
+    private func frontApp() -> (bundleID: String, name: String)? {
+        guard let a = NSWorkspace.shared.frontmostApplication, let b = a.bundleIdentifier else { return nil }
+        return (b, a.localizedName ?? b)
+    }
+    private func openFocus(for intervalID: UUID, at: Date) {
+        guard DocketSettings.focusEnabled, let app = frontApp() else { return }
+        focus = focus + [AppFocusSample(intervalID: intervalID, bundleID: app.bundleID, appName: app.name, start: at, end: nil)]
+        saveFocus()
+    }
+    private func closeFocus(for intervalIDs: Set<UUID>, at: Date) {
+        guard !intervalIDs.isEmpty else { return }
+        var changed = false
+        focus = focus.map { s in
+            guard s.end == nil, intervalIDs.contains(s.intervalID) else { return s }
+            changed = true
+            var n = s; n.end = max(s.start, at); return n
+        }
+        if changed { saveFocus() }
+    }
+    private func onFocusChange(at now: Date) {
+        let openIDs = Set(intervals.filter { $0.end == nil }.map(\.id))
+        guard !openIDs.isEmpty, DocketSettings.focusEnabled else { return }
+        closeFocus(for: openIDs, at: now)          // end the outgoing app's slice
+        openIDs.forEach { openFocus(for: $0, at: now) }   // start the incoming app's slice
+    }
+
+    func clearFocusData() {
+        focus = []
+        try? FileManager.default.removeItem(at: focusURL)
+    }
+
+    // Per-app breakdown for a task (its own + its subtasks' intervals).
+    func focusBreakdown(_ t: Todo, now: Date = Date()) -> [(bundleID: String, appName: String, seconds: TimeInterval)] {
+        let leaves = Set(leafIDs(of: t.id))
+        let intIDs = Set(intervals.filter { leaves.contains($0.taskID) }.map(\.id))
+        return appFocusBreakdown(intervalIDs: intIDs, in: focus, now: now)
     }
 
     // Close running timers for an away-event, remembering them so we can offer to resume.

@@ -92,6 +92,19 @@ struct TrackedInterval: Codable, Identifiable, Equatable {
     var isSynthetic: Bool     // true for intervals created by the migration
 }
 
+// MARK: - App focus
+
+// Which app was frontmost during a slice of a tracked interval. Only the app's
+// name/bundle is ever recorded — never window titles, URLs, or content.
+struct AppFocusSample: Codable, Identifiable, Equatable {
+    var id = UUID()
+    let intervalID: UUID
+    let bundleID: String
+    let appName: String
+    let start: Date
+    var end: Date?
+}
+
 // MARK: - Persistence envelopes
 
 // tasks.json is an object as of v2: { "schemaVersion": 2, "tasks": [...] }. v1 was a bare array.

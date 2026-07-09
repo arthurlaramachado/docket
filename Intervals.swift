@@ -62,6 +62,27 @@ func closeOpenIntervals(_ intervals: [TrackedInterval], taskIDs ids: Set<UUID>, 
     }
 }
 
+// Per-app focus totals over the given intervals, largest first. Grouped by
+// bundleID; carries a display name. Zero-length samples are ignored.
+func appFocusBreakdown(intervalIDs: Set<UUID>, in focus: [AppFocusSample], now: Date) -> [(bundleID: String, appName: String, seconds: TimeInterval)] {
+    var totals: [String: (name: String, secs: TimeInterval)] = [:]
+    for s in focus where intervalIDs.contains(s.intervalID) {
+        let dur = max(0, (s.end ?? now).timeIntervalSince(s.start))
+        guard dur > 0 else { continue }
+        totals[s.bundleID] = (s.appName, (totals[s.bundleID]?.secs ?? 0) + dur)
+    }
+    return totals.map { (bundleID: $0.key, appName: $0.value.name, seconds: $0.value.secs) }
+        .sorted { $0.seconds > $1.seconds }
+}
+
+// Close focus samples a crash left open, at the last heartbeat (mirrors intervals).
+func recoverOpenFocus(_ focus: [AppFocusSample], lastHeartbeat: Date?, now: Date) -> [AppFocusSample] {
+    focus.map { s in
+        guard s.end == nil else { return s }
+        var n = s; n.end = max(s.start, lastHeartbeat ?? s.start); return n
+    }
+}
+
 // Close intervals left open by a previous run (a crash / hard quit). Synthetic
 // intervals are never open, so they pass through untouched. end = lastHeartbeat,
 // clamped to not precede start; if there's no heartbeat, collapse to zero length
