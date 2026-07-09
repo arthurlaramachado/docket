@@ -118,6 +118,39 @@ import Foundation
         ], now: noon)
         assert(dueT.count == 1 && dueT[0].text == "today-am", "only incomplete tasks due today, got \(dueT.map(\.text))")
 
+        // CSV export: escaping, metric formulas, synthetic handling, focus shares.
+        let wsID = UUID()
+        let ws = [Workspace(id: wsID, name: "Work")]
+        var taskA = Todo(text: "Fix, now", workspaceId: wsID)   // comma → must be quoted
+        taskA.createdAt = t(1_000_000); taskA.completedAt = t(1_010_000); taskA.deadline = t(1_005_000)
+        let iv1 = TrackedInterval(id: UUID(), taskID: taskA.id, workspaceID: wsID, start: t(1_000_000), end: t(1_003_600), stopReason: .completed, isSynthetic: false)
+        let iv2 = TrackedInterval(id: UUID(), taskID: taskA.id, workspaceID: wsID, start: t(999_900), end: t(1_000_000), stopReason: .migrated, isSynthetic: true)
+        let exNow = t(2_000_000)
+        let cfg = ExportConfig(from: nil, to: nil, workspaceID: nil, delimiter: ",")
+        func lines(_ s: String) -> [String] { s.components(separatedBy: "\r\n").filter { !$0.isEmpty } }
+
+        let tcsv = tasksCSV([iv1, iv2], [taskA], ws, cfg, exNow)
+        assert(tcsv.contains("\"Fix, now\""), "title with comma is quoted")
+        assert(tcsv.contains("3700,3700"), "own+rollup include synthetic (3600+100)")
+        assert(tcsv.contains("0.3600"), "flow_efficiency = touch(3600)/lead(10000)")
+        assert(tcsv.contains("1.0000"), "fragmentation = 1 session per work-hour")
+        assert(tcsv.contains("Work") && tcsv.contains(",true,"), "workspace name + was_overdue")
+
+        let icsv = intervalsCSV([iv1, iv2], [taskA], ws, cfg, exNow)
+        assert(lines(icsv).count == 3, "header + 2 intervals, got \(lines(icsv).count)")
+        assert(icsv.contains("migrated"), "synthetic stop_reason present")
+
+        let dcsv = dailyCSV([iv1, iv2], [taskA], ws, cfg, exNow)
+        assert(lines(dcsv).count == 2, "daily excludes synthetic → header + 1 row, got \(lines(dcsv).count)")
+        assert(dcsv.contains(",3600,"), "tracked_sec 3600 (synthetic excluded)")
+
+        let acsv = appFocusCSV([iv1, iv2], [
+            AppFocusSample(intervalID: iv1.id, bundleID: "com.xcode", appName: "Xcode", start: t(1_000_000), end: t(1_001_800)),
+            AppFocusSample(intervalID: iv1.id, bundleID: "com.chrome", appName: "Chrome", start: t(1_001_800), end: t(1_003_600)),
+        ], [taskA], cfg, exNow)
+        assert(acsv.contains("0.5000"), "each app is half the task focus")
+        assert(acsv.contains("Xcode") && acsv.contains("Chrome"), "both apps listed")
+
         print("✅ all interval checks passed")
     }
 }

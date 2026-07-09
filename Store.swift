@@ -13,6 +13,7 @@ import CoreGraphics
     @Published var prompt: PausePrompt? = nil                        // non-blocking "welcome back" banner
     @Published var jumpToOverdue = false                             // set when a notification tap should open the Overdue tab
     @Published var notificationsDenied = false                       // set when the user declined the permission prompt
+    @Published var showExport = false                                // File → Export… menu command
 
     private let tasksURL, wsURL, intervalsURL, runtimeURL, v1BakURL, focusURL: URL
     private var heartbeat: Timer?
@@ -302,6 +303,23 @@ import CoreGraphics
     func clearFocusData() {
         focus = []
         try? FileManager.default.removeItem(at: focusURL)
+    }
+
+    // Build all CSVs in memory (pure), then write once. app_focus.csv is skipped
+    // entirely when focus collection is off, per spec.
+    func exportCSVs(_ config: ExportConfig, to dir: URL) throws {
+        let now = Date()
+        var files: [(String, String)] = [
+            ("intervals.csv", intervalsCSV(intervals, todos, workspaces, config, now)),
+            ("tasks.csv", tasksCSV(intervals, todos, workspaces, config, now)),
+            ("daily.csv", dailyCSV(intervals, todos, workspaces, config, now)),
+        ]
+        if DocketSettings.focusEnabled {
+            files.append(("app_focus.csv", appFocusCSV(intervals, focus, todos, config, now)))
+        }
+        for (name, content) in files {
+            try Data(content.utf8).write(to: dir.appendingPathComponent(name), options: [.atomic])
+        }
     }
 
     // Per-app breakdown for a task (its own + its subtasks' intervals).

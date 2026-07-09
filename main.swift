@@ -40,6 +40,7 @@ struct ContentView: View {
         } message: {
             Text(store.migrationError ?? "")
         }
+        .sheet(isPresented: $store.showExport) { ExportView(store: store) }
     }
 
     private var sidebar: some View {
@@ -615,6 +616,71 @@ struct OverdueRow: View {
     }
 }
 
+struct ExportView: View {
+    @ObservedObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    @State private var allTime = true
+    @State private var from = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
+    @State private var to = Date()
+    @State private var workspaceSel: UUID? = nil
+    @State private var semicolon = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Exportar CSV").font(.headline).padding([.top, .horizontal], 16)
+            Form {
+                Section("Período") {
+                    Toggle("Todo o histórico", isOn: $allTime)
+                    if !allTime {
+                        DatePicker("De", selection: $from, displayedComponents: .date)
+                        DatePicker("Até", selection: $to, displayedComponents: .date)
+                    }
+                }
+                Section {
+                    Picker("Workspace", selection: $workspaceSel) {
+                        Text("Todos").tag(UUID?.none)
+                        ForEach(store.workspaces) { ws in Text(ws.name).tag(UUID?.some(ws.id)) }
+                    }
+                    Picker("Separador", selection: $semicolon) {
+                        Text("Vírgula ( , )").tag(false)
+                        Text("Ponto e vírgula ( ; )").tag(true)
+                    }
+                }
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Cancelar") { dismiss() }
+                Button("Escolher pasta e exportar…") { runExport() }
+                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+        }
+        .frame(width: 460, height: 380)
+    }
+
+    private func runExport() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Exportar"
+        panel.message = "Escolha a pasta onde salvar os arquivos CSV"
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let cal = Calendar.current
+        let config = ExportConfig(
+            from: allTime ? nil : cal.startOfDay(for: from),
+            to: allTime ? nil : cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: to)),
+            workspaceID: workspaceSel,
+            delimiter: semicolon ? ";" : ","
+        )
+        do { try store.exportCSVs(config, to: dir); dismiss() }
+        catch { self.error = "Falha ao exportar: \(error.localizedDescription)" }
+    }
+}
+
 // Horizontal "where did my focus go" bar for a task: proportional segments + caption.
 struct FocusBar: View {
     let breakdown: [(bundleID: String, appName: String, seconds: TimeInterval)]
@@ -706,6 +772,12 @@ struct DocketApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(store: store).onAppear { appDelegate.store = store }
+        }
+        .commands {
+            CommandGroup(after: .importExport) {
+                Button("Export…") { store.showExport = true }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+            }
         }
         Settings { SettingsView(store: store) }
     }
