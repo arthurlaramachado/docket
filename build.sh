@@ -22,7 +22,7 @@ rm -rf Docket.iconset icon_master.png
 # --- binary ---
 # List sources explicitly: makeicon.swift is a build-time script (top-level code),
 # not part of the app — a *.swift glob would pull it in and break the compile.
-swiftc -O -parse-as-library main.swift Model.swift Intervals.swift -o "$APP/Contents/MacOS/Docket"
+swiftc -O -parse-as-library main.swift Model.swift Intervals.swift Store.swift Settings.swift -o "$APP/Contents/MacOS/Docket"
 
 echo "✅ Built: $APP"
 echo "   Install:  cp -R $APP /Applications/"

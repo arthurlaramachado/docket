@@ -57,6 +57,18 @@ import Foundation
         let recNoHB = recoverOpenIntervals([openReal], lastHeartbeat: nil, now: now)
         assert(recNoHB[0].end == recNoHB[0].start, "no heartbeat → zero-length")
 
+        // auto-pause: idle truncates at (now - idle), excluding the idle stretch.
+        // Timer ran from t(0); at now=t(10000) idle=600s → close at t(9400).
+        let running = iv(A, 0, nil)
+        let idle = 600.0
+        let paused = closeOpenIntervals([running], taskIDs: [A], at: now.addingTimeInterval(-idle), reason: .idle)
+        assert(paused[0].end == t(9_400) && paused[0].stopReason == .idle, "idle closes at now-idle")
+        let tracked = ownTrackedSeconds(A, in: paused, now: now)
+        assert(abs(tracked - 9_400) < 0.001, "idle time (600s) is excluded, got \(tracked)")
+        // clamp: closing before start can't produce negative duration.
+        let clamped = closeOpenIntervals([iv(A, 9_000, nil)], taskIDs: [A], at: t(1_000), reason: .idle)
+        assert(clamped[0].end == t(9_000), "end clamped to start")
+
         print("✅ all interval checks passed")
     }
 }

@@ -76,6 +76,7 @@ enum StopReason: String, Codable {
     case idle            // idleness detected
     case systemSleep
     case screenLocked
+    case userSwitched    // fast user switching (session resigned active)
     case appQuit
     case crashRecovered  // closed on the next boot, from the heartbeat
     case migrated
@@ -101,7 +102,34 @@ struct TasksFile: Codable {
 
 struct Runtime: Codable {
     var lastHeartbeat: Date
+    var pendingGap: IdleGap? = nil   // set when idle truncated a timer; survives quit so it can be resolved on launch
 }
+
+// An idle period that truncated one or more running timers, awaiting the user's decision.
+struct IdleGap: Codable, Equatable {
+    var start: Date
+    var taskIDs: [UUID]   // leaves that were running when idle hit (to optionally resume)
+}
+
+// Timers paused by sleep / lock / user-switch, held in memory until the matching resume event.
+struct Suspension {
+    let reason: StopReason
+    let taskIDs: [UUID]
+}
+
+// Drives the non-blocking "welcome back" banner.
+struct PausePrompt: Identifiable {
+    enum Kind: Equatable {
+        case idle(away: TimeInterval)      // returned from idleness → discard / count / discard+resume
+        case awayReturn(reason: StopReason) // woke / unlocked → resume or not
+    }
+    let id = UUID()
+    let kind: Kind
+    let taskIDs: [UUID]
+    let at: Date
+}
+
+enum IdleResolution { case discard, count, discardResume }
 
 // MARK: - Workspace
 

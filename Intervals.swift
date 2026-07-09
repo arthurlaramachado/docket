@@ -52,6 +52,16 @@ func migrationIntervals(from todos: [Todo], now: Date) -> [TrackedInterval] {
     return todos.flatMap { walk($0, workspaceID: $0.workspaceId) }
 }
 
+// Close the open intervals whose taskID is in `ids`, at `at` with `reason`.
+// `at` is clamped to the interval's start so a duration can never go negative —
+// this is how idle truncation lands the end at (now − idle), not at detection.
+func closeOpenIntervals(_ intervals: [TrackedInterval], taskIDs ids: Set<UUID>, at: Date, reason: StopReason) -> [TrackedInterval] {
+    intervals.map { iv in
+        guard iv.end == nil, ids.contains(iv.taskID) else { return iv }
+        var n = iv; n.end = max(iv.start, at); n.stopReason = reason; return n
+    }
+}
+
 // Close intervals left open by a previous run (a crash / hard quit). Synthetic
 // intervals are never open, so they pass through untouched. end = lastHeartbeat,
 // clamped to not precede start; if there's no heartbeat, collapse to zero length
